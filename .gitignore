@@ -1,0 +1,11 @@
+# Build artifacts
+pdfcuts.exe
+*.exe
+
+# Debug / screenshots
+shot*.png
+dbg*.txt
+
+# Go
+*.test
+*.out
