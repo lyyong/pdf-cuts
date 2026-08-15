@@ -3,6 +3,8 @@
 package print
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -10,6 +12,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -20,7 +23,9 @@ var (
 	procOpenPrinterW        = winspool.NewProc("OpenPrinterW")
 	procClosePrinter        = winspool.NewProc("ClosePrinter")
 	procGetDefaultPrinterW  = winspool.NewProc("GetDefaultPrinterW")
+	procGetPrinterW         = winspool.NewProc("GetPrinterW")
 	procDocumentPropertiesW = winspool.NewProc("DocumentPropertiesW")
+	procDeviceCapabilitiesW = winspool.NewProc("DeviceCapabilitiesW")
 
 	procCreateDCW     = gdi32.NewProc("CreateDCW")
 	procDeleteDC      = gdi32.NewProc("DeleteDC")
@@ -40,8 +45,25 @@ const (
 	dmInBuffer  = 0x00000001
 	dmOutBuffer = 0x00000002
 
+	// DEVMODE dmFields bit flags and paper/orientation values (wingdi.h).
+	dmOrientation    = 0x00000001
+	dmPaperSize      = 0x00000002
+	dmPaperLength    = 0x00000004
+	dmPaperWidth     = 0x00000008
+	dmCopies         = 0x00000100
+	dmCollate        = 0x00008000
+	dmOrientPortrait = 1
+	dmPaperUser      = 256 // DMPAPER_USER: custom paper size
+
+	dcPaperSize = 8 // DeviceCapabilitiesW DC_PAPERSIZE (tenths of mm)
+
 	logPixelsX = 88
 	logPixelsY = 90
+
+	horzSize = 4  // GetDeviceCaps: physical width in mm
+	vertSize = 6  // GetDeviceCaps: physical height in mm
+	horzRes  = 8  // GetDeviceCaps: printable width in px
+	vertRes  = 10 // GetDeviceCaps: printable height in px
 
 	dibRGBColors = 0
 	srcCopy      = 0x00CC0020
@@ -201,6 +223,24 @@ type Job struct {
 	// OutputPath redirects the print job to a file (used for testing with
 	// "Microsoft Print to PDF"; empty means normal printing).
 	OutputPath string
+	// PaperWidthMM/PaperHeightMM is the PHYSICAL label (paper) size. Thermal
+	// label printers feed and scale at the driver's selected form size, so the
+	// form must be the loaded label size, not the content size — setting it to
+	// the content size makes the printer misfeed (blank labels / content on
+	// the wrong label). When >0 the driver's form is forced to this size and
+	// the content (WidthMM x HeightMM) is drawn inside it; when 0 the driver's
+	// current form is kept.
+	PaperWidthMM  float64
+	PaperHeightMM float64
+	// Log receives per-job diagnostics (DPI, form the driver actually used...)
+	// so size-mismatch problems are diagnosable from the app log.
+	Log func(format string, args ...any)
+}
+
+func (j Job) logf(format string, args ...any) {
+	if j.Log != nil {
+		j.Log(format, args...)
+	}
 }
 
 // PixelSize converts a physical size in mm to device pixels at the given DPI.
@@ -214,6 +254,216 @@ func PixelSize(widthMM, heightMM float64, dpiX, dpiY int) (int, int) {
 		h = 1
 	}
 	return w, h
+}
+
+// printerPort returns the PRINTER_INFO_2W port name (needed by
+// DeviceCapabilitiesW) for printer handle h.
+func printerPort(h windows.Handle) string {
+	var needed uint32
+	r, _, _ := procGetPrinterW.Call(uintptr(h), 2, 0, 0, uintptr(unsafe.Pointer(&needed)))
+	if r == 0 || needed == 0 {
+		return ""
+	}
+	buf := make([]byte, needed)
+	r, _, _ = procGetPrinterW.Call(uintptr(h), 2, uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(needed), uintptr(unsafe.Pointer(&needed)))
+	if r == 0 {
+		return ""
+	}
+	pi := (*printerInfo2)(unsafe.Pointer(&buf[0]))
+	if pi.PortName == nil {
+		return ""
+	}
+	return windows.UTF16PtrToString(pi.PortName)
+}
+
+// paperSizeIndex finds the driver's built-in paper form (1-based DMPAPER_
+// index, DC_PAPERSIZE array is in the same order) whose size in tenths of mm
+// exactly matches widthMM x heightMM. Returns 0 when there is no exact match
+// (caller should fall back to DMPAPER_USER custom size).
+func paperSizeIndex(name, port string, widthMM, heightMM float64) int {
+	tw := int32(math.Round(widthMM * 10))
+	th := int32(math.Round(heightMM * 10))
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	var portPtr *uint16
+	if port != "" {
+		if p, err := windows.UTF16PtrFromString(port); err == nil {
+			portPtr = p
+		}
+	}
+	n, _, _ := procDeviceCapabilitiesW.Call(uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(portPtr)),
+		dcPaperSize, 0, 0)
+	// Failure returns DWORD -1 (0xFFFFFFFF). Mask to the low 32 bits: the
+	// upper half of RAX is unspecified on x64.
+	if n == 0 || n&0xFFFFFFFF == 0xFFFFFFFF {
+		return 0
+	}
+	buf := make([]byte, int(n)*4) // each paper: SHORT width + SHORT height
+	r, _, _ := procDeviceCapabilitiesW.Call(uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(portPtr)),
+		dcPaperSize, uintptr(unsafe.Pointer(&buf[0])), 0)
+	if r != n {
+		return 0
+	}
+	for i := range int(n) {
+		p := *(*[2]int16)(unsafe.Pointer(&buf[i*4]))
+		if int32(p[0]) == tw && int32(p[1]) == th {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// setPaperSize edits the DEVMODE so the driver selects a form of exactly
+// widthMM x heightMM (tenths of mm): paperIndex = 1-based DMPAPER_ index
+// from paperSizeIndex (0 = custom DMPAPER_USER size via PaperWidth/Length).
+func setPaperSize(dm *devMode, widthMM, heightMM float64, paperIndex int) {
+	if widthMM <= 0 || heightMM <= 0 {
+		return
+	}
+	dm.Fields |= dmOrientation | dmPaperSize | dmPaperLength | dmPaperWidth
+	dm.Orientation = dmOrientPortrait
+	dm.PaperWidth = int16(math.Round(widthMM * 10))
+	dm.PaperLength = int16(math.Round(heightMM * 10))
+	if paperIndex > 0 {
+		dm.PaperSize = int16(paperIndex) // exact built-in form
+	} else {
+		dm.PaperSize = dmPaperUser // custom size via PaperWidth/PaperLength
+	}
+}
+
+// ErrNeedAdminLabelSize is returned by Print when the driver requires its
+// private FORMS label-size registry table to be written but the process lacks
+// admin rights. Callers can elevate and retry (see ApplyXprinterForms).
+var ErrNeedAdminLabelSize = errors.New("admin rights required to set the label size")
+
+// activeFormEntry returns the FORMS table entry the driver currently uses:
+// 0 for the "USER" custom form, or the selected preset index. The driver
+// encodes the selection in the DEVMODE as dmPaperSize = DMPAPER_USER + index.
+func activeFormEntry(printer string) int {
+	namePtr, err := windows.UTF16PtrFromString(printer)
+	if err != nil {
+		return 0
+	}
+	var h windows.Handle
+	r, _, _ := procOpenPrinterW.Call(uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(&h)), 0)
+	if r == 0 {
+		return 0
+	}
+	defer procClosePrinter.Call(uintptr(h))
+	size, _, _ := procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)), 0, 0, 0)
+	if size == 0 {
+		return 0
+	}
+	dm := make([]byte, size)
+	r, _, _ = procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(&dm[0])), uintptr(unsafe.Pointer(&dm[0])), dmInBuffer|dmOutBuffer)
+	if r == 0 {
+		return 0
+	}
+	d := (*devMode)(unsafe.Pointer(&dm[0]))
+	if ps := int(d.PaperSize); ps > dmPaperUser && ps <= dmPaperUser+64 {
+		return ps - dmPaperUser
+	}
+	return 0
+}
+
+// patchFormsBlob updates one entry of an Xprinter/Hanin label-driver FORMS
+// table: 112-byte entries, name (UTF-16) at +4, label width/length in
+// micrometres at +68/+72 (u32 LE). entry 0 is "USER", entries 1+ are the
+// driver's built-in presets. The driver reads the ACTIVE entry at print time.
+func patchFormsBlob(v []byte, widthMM, heightMM float64, entry int) ([]byte, error) {
+	if len(v) < 76 || len(v)%112 != 0 {
+		return nil, fmt.Errorf("unexpected FORMS layout (%d bytes)", len(v))
+	}
+	if entry < 0 || entry*112+76 > len(v) {
+		return nil, fmt.Errorf("FORM entry %d out of range", entry)
+	}
+	if entry == 0 {
+		name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&v[4])), 32))
+		if name != "USER" {
+			return nil, fmt.Errorf("unexpected FORMS entry 0 name %q (not USER)", name)
+		}
+	}
+	out := append([]byte(nil), v...)
+	off := entry * 112
+	binary.LittleEndian.PutUint32(out[off+68:], uint32(math.Round(widthMM*1000)))
+	binary.LittleEndian.PutUint32(out[off+72:], uint32(math.Round(heightMM*1000)))
+	return out, nil
+}
+
+// applyXprinterForms sets the printer's label size through the driver's
+// private FORMS registry table (HKLM — needs admin rights), patching whichever
+// entry the driver currently uses (USER custom or the selected preset).
+func applyXprinterForms(printer string, widthMM, heightMM float64) error {
+	path := `SYSTEM\CurrentControlSet\Control\Print\Printers\` + printer + `\PrinterDriverData`
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("open printer driver data (admin needed?): %w", err)
+	}
+	defer k.Close()
+	v, _, err := k.GetBinaryValue("FORMS")
+	if err != nil {
+		return fmt.Errorf("read FORMS: %w", err)
+	}
+	out, err := patchFormsBlob(v, widthMM, heightMM, activeFormEntry(printer))
+	if err != nil {
+		return err
+	}
+	if err := k.SetBinaryValue("FORMS", out); err != nil {
+		return fmt.Errorf("write FORMS: %w", err)
+	}
+	return nil
+}
+
+// ApplyXprinterForms sets the printer's label size via its FORMS registry
+// table. Used by the elevated helper process (needs admin rights).
+func ApplyXprinterForms(printer string, widthMM, heightMM float64) error {
+	return applyXprinterForms(printer, widthMM, heightMM)
+}
+
+// PhysicalPaper returns the printer's current physical paper size in mm as
+// reported by GetDeviceCaps(HORZSIZE/VERTSIZE) after CreateDC (the driver
+// reads its active FORMS entry at DC creation, so this reflects the real
+// label size, not the stale DEVMODE metadata).
+func PhysicalPaper(printer string) (int, int, error) {
+	namePtr, err := windows.UTF16PtrFromString(printer)
+	if err != nil {
+		return 0, 0, err
+	}
+	var h windows.Handle
+	r, _, e := procOpenPrinterW.Call(uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(&h)), 0)
+	if r == 0 {
+		return 0, 0, fmt.Errorf("OpenPrinter(%s): %w", printer, e)
+	}
+	defer procClosePrinter.Call(uintptr(h))
+	size, _, _ := procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)), 0, 0, 0)
+	if size == 0 {
+		return 0, 0, fmt.Errorf("DocumentProperties: could not query DEVMODE size")
+	}
+	dm := make([]byte, size)
+	r, _, e = procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(&dm[0])), uintptr(unsafe.Pointer(&dm[0])), dmInBuffer|dmOutBuffer)
+	if r == 0 {
+		return 0, 0, fmt.Errorf("DocumentProperties: %w", e)
+	}
+	hdc, _, _ := procCreateDCW.Call(0, uintptr(unsafe.Pointer(namePtr)), 0, uintptr(unsafe.Pointer(&dm[0])))
+	if hdc == 0 {
+		return 0, 0, fmt.Errorf("CreateDC(%s) failed", printer)
+	}
+	defer procDeleteDC.Call(hdc)
+	return int(getDeviceCaps(hdc, horzSize)), int(getDeviceCaps(hdc, vertSize)), nil
+}
+
+// paperMatches reports whether the driver's physical size (mm) equals the
+// requested size within tolerance.
+func paperMatches(physW, physH int, widthMM, heightMM float64) bool {
+	pw, ph := int(math.Round(widthMM)), int(math.Round(heightMM))
+	return physW > 0 && physH > 0 &&
+		math.Abs(float64(physW)-float64(pw)) <= 3 &&
+		math.Abs(float64(physH)-float64(ph)) <= 3
 }
 
 // Print sends job to the printer: copies are separate pages in one print job.
@@ -249,6 +499,35 @@ func Print(job Job) error {
 	if r == 0 {
 		return fmt.Errorf("DocumentProperties: %w", e)
 	}
+	dmd := (*devMode)(unsafe.Pointer(&dm[0]))
+
+	// Never inherit the driver's stored copy count / collation: copies are
+	// produced by our own StartPage loop below. A stale dmCopies (e.g. 5) in
+	// the saved DEVMODE makes the driver replicate each page.
+	dmd.Fields |= dmCopies | dmCollate
+	dmd.Copies = 1
+	dmd.Collate = 0
+
+	// Paper/form selection. Thermal label printers feed and scale at the
+	// selected form size, so the form must be the PHYSICAL label size
+	// (PaperWidthMM/HeightMM), not the content size (WidthMM/HeightMM).
+	// Forcing a content-size form that differs from the loaded labels makes
+	// the printer misfeed (extra blank labels, content on the wrong label,
+	// driver-side rescaling). When no paper size is given, keep the driver's
+	// current form and draw the content at its exact mm size inside it.
+	forcePaper := job.PaperWidthMM > 0 && job.PaperHeightMM > 0
+	paperW, paperH := job.WidthMM, job.HeightMM
+	if forcePaper {
+		paperW, paperH = job.PaperWidthMM, job.PaperHeightMM
+		port := printerPort(h)
+		idx := paperSizeIndex(job.Printer, port, paperW, paperH)
+		setPaperSize(dmd, paperW, paperH, idx)
+		r, _, e = procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(&dm[0])), uintptr(unsafe.Pointer(&dm[0])), dmInBuffer|dmOutBuffer)
+		if r == 0 {
+			return fmt.Errorf("DocumentProperties(apply paper size): %w", e)
+		}
+	}
 
 	hdc, _, _ := procCreateDCW.Call(0, uintptr(unsafe.Pointer(namePtr)), 0, uintptr(unsafe.Pointer(&dm[0])))
 	if hdc == 0 {
@@ -260,6 +539,76 @@ func Print(job Job) error {
 	dpiY := int(getDeviceCaps(hdc, logPixelsY))
 	if dpiX < 1 || dpiY < 1 {
 		return fmt.Errorf("GetDeviceCaps returned invalid DPI (%d x %d)", dpiX, dpiY)
+	}
+
+	// Diagnostics: report what the driver actually used so paper/form
+	// mismatches are visible in app.log.
+	physW := int(getDeviceCaps(hdc, horzSize))
+	physH := int(getDeviceCaps(hdc, vertSize))
+	printW := int(getDeviceCaps(hdc, horzRes))
+	printH := int(getDeviceCaps(hdc, vertRes))
+	printWmm := float64(printW) / float64(dpiX) * 25.4
+	printHmm := float64(printH) / float64(dpiY) * 25.4
+	job.logf("print job: printer=%q dpi=%dx%d paper(physical)=%dx%dmm printable=%.1fx%.1fmm "+
+		"content=%.1fx%.1fmm formRequested=%v paper=%.1fx%.1fmm copies=%d",
+		job.Printer, dpiX, dpiY, physW, physH, printWmm, printHmm,
+		job.WidthMM, job.HeightMM, forcePaper, paperW, paperH, job.Copies)
+	if physH > 0 && float64(physH) > job.HeightMM*1.5+5 {
+		job.logf("print job: WARNING driver paper height %dmm is much larger than content height %.1fmm — "+
+			"the driver form does not match the loaded labels; set the label size in the driver "+
+			"printer preferences or enter it in the app's paper-size fields", physH, job.HeightMM)
+	}
+	if printWmm+1 < job.WidthMM {
+		job.logf("print job: WARNING printable width %.1fmm < content width %.1fmm — content will be clipped", printWmm, job.WidthMM)
+	}
+
+	// Fail fast when the requested paper size was not adopted. Xprinter-style
+	// label drivers ignore the public DEVMODE paper fields and keep the label
+	// size in their private FORMS registry table — try writing it directly.
+	if forcePaper && physW > 0 && physH > 0 &&
+		!paperMatches(physW, physH, paperW, paperH) {
+		pw, ph := int(math.Round(paperW)), int(math.Round(paperH))
+		applied := false
+		if err := applyXprinterForms(job.Printer, paperW, paperH); err != nil {
+			job.logf("print job: FORMS registry apply failed: %v", err)
+			if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				return fmt.Errorf("%w: %v", ErrNeedAdminLabelSize, err)
+			}
+		} else {
+			applied = true
+			job.logf("print job: label size set via FORMS registry to %dx%dmm", pw, ph)
+			procDeleteDC.Call(hdc)
+			r, _, e = procDocumentPropertiesW.Call(0, uintptr(h), uintptr(unsafe.Pointer(namePtr)),
+				uintptr(unsafe.Pointer(&dm[0])), uintptr(unsafe.Pointer(&dm[0])), dmInBuffer|dmOutBuffer)
+			if r == 0 {
+				return fmt.Errorf("DocumentProperties(re-fetch after label-size apply): %w", e)
+			}
+			hdc, _, _ = procCreateDCW.Call(0, uintptr(unsafe.Pointer(namePtr)), 0, uintptr(unsafe.Pointer(&dm[0])))
+			if hdc == 0 {
+				return fmt.Errorf("CreateDC(%s) failed after label-size apply", job.Printer)
+			}
+			defer procDeleteDC.Call(hdc)
+			physW = int(getDeviceCaps(hdc, horzSize))
+			physH = int(getDeviceCaps(hdc, vertSize))
+			printW = int(getDeviceCaps(hdc, horzRes))
+			printH = int(getDeviceCaps(hdc, vertRes))
+			printWmm = float64(printW) / float64(dpiX) * 25.4
+			printHmm = float64(printH) / float64(dpiY) * 25.4
+		}
+		if !paperMatches(physW, physH, paperW, paperH) {
+			if applied {
+				return fmt.Errorf("已自动写入打印机标签尺寸 %d×%dmm，但驱动仍使用 %d×%dmm。\n\n"+
+					"请在 Windows 打印机首选项中手动将标签尺寸设为 %d×%dmm（和实际标签一致），\n"+
+					"然后在程序里把\"纸张宽度/高度\"留空重新打印。",
+					pw, ph, physW, physH, pw, ph)
+			}
+			return fmt.Errorf("无法设置打印机纸张尺寸：请求 %d×%dmm，驱动实际为 %d×%dmm。\n\n"+
+				"已尝试自动写入驱动标签尺寸表但未成功（需管理员权限）。请：\n"+
+				"1. 右键 pdfcuts.exe → 以管理员身份运行，然后重新打印；或\n"+
+				"2. 在 Windows 打印机首选项中将标签尺寸手动设为 %d×%dmm，\n"+
+				"   然后在程序里把\"纸张宽度/高度\"留空。",
+				pw, ph, physW, physH, pw, ph)
+		}
 	}
 
 	dstW, dstH := PixelSize(job.WidthMM, job.HeightMM, dpiX, dpiY)

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"fyne.io/fyne/v2"
 	fyneapp "fyne.io/fyne/v2/app"
@@ -30,10 +35,87 @@ import (
 	"pdfcuts/internal/print"
 )
 
+var (
+	shell32 = windows.NewLazySystemDLL("shell32.dll")
+	user32  = windows.NewLazySystemDLL("user32.dll")
+
+	procShellExecuteW = shell32.NewProc("ShellExecuteW")
+	procMessageBoxW   = user32.NewProc("MessageBoxW")
+)
+
+const (
+	swShown               = 1
+	seeMaskNocloseprocess = 0x00000040
+	mbIconInformation     = 0x40
+	mbSystemModal         = 0x1000
+)
+
 const (
 	displayDPI = 144.0
 	printDPI   = 300
 )
+
+// runApplyForms is the elevated helper: writes the printer's label size to
+// the driver's FORMS registry table, then reports the result in a message box.
+func runApplyForms(args []string) int {
+	if len(args) < 3 {
+		return 1
+	}
+	printer := args[0]
+	w, _ := strconv.ParseFloat(args[1], 64)
+	h, _ := strconv.ParseFloat(args[2], 64)
+	if err := print.ApplyXprinterForms(printer, w, h); err != nil {
+		messageBox("设置标签尺寸失败", fmt.Sprintf("打印机 %s 设置 %.1f×%.1fmm 失败：\n%v", printer, w, h, err))
+		return 1
+	}
+	messageBox("设置成功", fmt.Sprintf("已将 %s 的标签尺寸设置为 %.1f×%.1fmm，可以重新打印了。", printer, w, h))
+	return 0
+}
+
+// messageBox shows a modal information dialog (used by the elevated helper,
+// which does not create a Fyne window).
+func messageBox(title, text string) {
+	t, _ := windows.UTF16PtrFromString(title)
+	tt, _ := windows.UTF16PtrFromString(text)
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(tt)), uintptr(unsafe.Pointer(t)), mbIconInformation|mbSystemModal)
+}
+
+// elevateApplyForms relaunches the app elevated (UAC) in -applyforms mode to
+// write the driver's label-size registry table, waiting for it to finish.
+func elevateApplyForms(args string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	op, _ := windows.UTF16PtrFromString("runas")
+	file, _ := windows.UTF16PtrFromString(exe)
+	par, _ := windows.UTF16PtrFromString(args)
+	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(op)), uintptr(unsafe.Pointer(file)),
+		uintptr(unsafe.Pointer(par)), 0, seeMaskNocloseprocess)
+	if uintptr(r) <= 32 {
+		return fmt.Errorf("提权失败或被取消 (code %d)", uintptr(r))
+	}
+	windows.WaitForSingleObject(windows.Handle(r), windows.INFINITE)
+	windows.CloseHandle(windows.Handle(r))
+	return nil
+}
+
+// printWithLabelApply prints job; if the driver ignores the public paper
+// fields and the label-size registry write needs admin (Xprinter-style),
+// elevate once via UAC and retry.
+func (a *appUI) printWithLabelApply(job print.Job, bi int) error {
+	err := print.Print(job)
+	if err == nil || !errors.Is(err, print.ErrNeedAdminLabelSize) {
+		return err
+	}
+	logFile("print block %d: label-size apply needs admin, elevating", bi+1)
+	args := fmt.Sprintf("-applyforms %q %d %d",
+		job.Printer, int(math.Round(job.PaperWidthMM)), int(math.Round(job.PaperHeightMM)))
+	if e := elevateApplyForms(args); e != nil {
+		return fmt.Errorf("%v（自动提权失败：%v）", err, e)
+	}
+	return print.Print(job)
+}
 
 // logFile appends a line to %USERPROFILE%/.pdfcuts/app.log.
 func logFile(format string, args ...any) {
@@ -125,9 +207,21 @@ type appUI struct {
 	printerSel *widget.Select
 	sensLabel  *widget.Label
 	zoomLabel  *widget.Label
+
+	// app-level printer paper size (physical label size, mm; 0 = unset)
+	paperWmm    float64
+	paperHmm    float64
+	paperWEntry *widget.Entry
+	paperHEntry *widget.Entry
+	paperStatus *widget.Label
 }
 
 func main() {
+	// Elevated helper mode: pdfcuts.exe -applyforms "<printer>" <w> <h>
+	// writes the driver's label-size registry (UAC-triggered by the parent).
+	if len(os.Args) > 1 && os.Args[1] == "-applyforms" {
+		os.Exit(runApplyForms(os.Args[2:]))
+	}
 	a := fyneapp.NewWithID("com.pdfcuts.app")
 	w := a.NewWindow("PDF 标签切分打印")
 	w.Resize(fyne.NewSize(1360, 820))
@@ -198,6 +292,28 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 		container.NewHBox(prevBtn, a.pageNav, nextBtn),
 	)
 
+	// 打印机纸张尺寸设置（物理标签纸尺寸，和打印内容尺寸不同）
+	a.paperWEntry = widget.NewEntry()
+	a.paperWEntry.SetPlaceHolder("纸张宽 mm")
+	a.paperHEntry = widget.NewEntry()
+	a.paperHEntry.SetPlaceHolder("纸张高 mm")
+	pref := fyne.CurrentApp().Preferences()
+	if w := pref.Float("paperWmm"); w > 0 {
+		a.paperWmm = w
+		a.paperWEntry.SetText(fmt.Sprintf("%.1f", w))
+	}
+	if h := pref.Float("paperHmm"); h > 0 {
+		a.paperHmm = h
+		a.paperHEntry.SetText(fmt.Sprintf("%.1f", h))
+	}
+	a.paperStatus = widget.NewLabel("")
+	applyPaper := widget.NewButtonWithIcon("设置纸张大小", theme.ConfirmIcon(), a.applyPaperSize)
+	paperRow := container.NewHBox(
+		widget.NewLabel("打印机纸张:"), a.paperWEntry, widget.NewLabel("×"), a.paperHEntry,
+		applyPaper, a.paperStatus,
+	)
+	topBar := container.NewVBox(top, paperRow)
+
 	a.pageImage = canvas.NewImageFromImage(nil)
 	a.pageImage.FillMode = canvas.ImageFillOriginal
 	a.pageScroll = container.NewVScroll(a.pageImage)
@@ -212,7 +328,47 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 
 	split := container.NewHSplit(a.pageScroll, panelScroll)
 	split.SetOffset(0.62)
-	return container.NewBorder(top, bottom, nil, nil, split)
+	return container.NewBorder(topBar, bottom, nil, nil, split)
+}
+
+// applyPaperSize sets the printer's physical label size from the paper inputs
+// and applies it to the driver (elevating via UAC once when needed).
+func (a *appUI) applyPaperSize() {
+	if a.printer == "" {
+		dialog.ShowInformation("提示", "请先选择打印机", a.win)
+		return
+	}
+	w, err1 := strconv.ParseFloat(strings.TrimSpace(a.paperWEntry.Text), 64)
+	h, err2 := strconv.ParseFloat(strings.TrimSpace(a.paperHEntry.Text), 64)
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		dialog.ShowInformation("提示", "请输入有效的纸张宽度和高度（mm）", a.win)
+		return
+	}
+	a.paperWmm, a.paperHmm = w, h
+	fyne.CurrentApp().Preferences().SetFloat("paperWmm", w)
+	fyne.CurrentApp().Preferences().SetFloat("paperHmm", h)
+	a.paperStatus.SetText("正在设置...")
+	err := print.ApplyXprinterForms(a.printer, w, h)
+	if err != nil && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		args := fmt.Sprintf("-applyforms %q %d %d", a.printer, int(math.Round(w)), int(math.Round(h)))
+		if e := elevateApplyForms(args); e != nil {
+			a.paperStatus.SetText("设置失败")
+			showError(a.win, "设置纸张尺寸失败", fmt.Sprintf("自动提权失败：%v\n原错误：%v", e, err))
+			return
+		}
+	} else if err != nil {
+		a.paperStatus.SetText("设置失败")
+		showError(a.win, "设置纸张尺寸失败", err.Error())
+		return
+	}
+	// verify the driver actually adopted the size
+	if pw, ph, verr := print.PhysicalPaper(a.printer); verr == nil && (pw != int(math.Round(w)) || ph != int(math.Round(h))) {
+		a.paperStatus.SetText(fmt.Sprintf("驱动仍为 %d×%dmm", pw, ph))
+		dialog.ShowInformation("注意", fmt.Sprintf("已写入驱动配置，但当前实际纸张仍为 %d×%dmm。\n请检查标签纸尺寸是否匹配、传感器/间隙设置是否正确。", pw, ph), a.win)
+		return
+	}
+	a.paperStatus.SetText(fmt.Sprintf("已设置 %.1f×%.1fmm", w, h))
+	dialog.ShowInformation("设置成功", fmt.Sprintf("打印机 %s 纸张尺寸已设置为 %.1f×%.1fmm", a.printer, w, h), a.win)
 }
 
 func (a *appUI) refreshPrinters() {
@@ -617,8 +773,14 @@ func (a *appUI) printBlocks(idxs []int) {
 				HeightMM: b.Hmm,
 				Copies:   b.Copies,
 				Image:    crop,
+				Log:      logFile,
 			}
-			if err := print.Print(job); err != nil {
+			if a.paperWmm > 0 && a.paperHmm > 0 {
+				job.PaperWidthMM = a.paperWmm
+				job.PaperHeightMM = a.paperHmm
+			}
+			err = a.printWithLabelApply(job, bi)
+			if err != nil {
 				logFile("print block %d: %v", bi+1, err)
 				errs = append(errs, fmt.Sprintf("块%d: %v", bi+1, err))
 			}
