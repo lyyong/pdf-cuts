@@ -618,9 +618,10 @@ func Print(job Job) error {
 
 	dstW, dstH := PixelSize(job.WidthMM, job.HeightMM, dpiX, dpiY)
 
-	// Centre the content inside the printable area when it is smaller than the
-	// paper (labels are normally centred on the label). Clamp to the top-left
-	// when the content fills or exceeds the printable area.
+	// Scale the content down (keep aspect ratio) when it exceeds the printable
+	// area so it is never truncated, then centre it inside the printable area
+	// (labels are normally centred on the label).
+	dstW, dstH = fitToPrintable(dstW, dstH, printW, printH)
 	offX := centerOffset(dstW, printW)
 	offY := centerOffset(dstH, printH)
 	job.logf("print job: content %dx%dpx inside printable %dx%dpx -> offset %d,%d",
@@ -731,6 +732,16 @@ func centerOffset(dst, area int) int {
 		return (area - dst) / 2
 	}
 	return 0
+}
+
+// fitToPrintable scales dst down to fit inside the printable area (preserving
+// aspect ratio) so content is never truncated; unknown (<=0) areas are kept.
+func fitToPrintable(dstW, dstH, printW, printH int) (int, int) {
+	if printW > 0 && printH > 0 && (dstW > printW || dstH > printH) {
+		fit := math.Min(float64(printW)/float64(dstW), float64(printH)/float64(dstH))
+		return int(math.Round(float64(dstW) * fit)), int(math.Round(float64(dstH) * fit))
+	}
+	return dstW, dstH
 }
 
 // lum returns the perceptual luminance of an RGB pixel (0..255).

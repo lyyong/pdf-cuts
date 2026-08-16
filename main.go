@@ -42,6 +42,7 @@ var (
 	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
 	procMessageBoxW      = user32.NewProc("MessageBoxW")
 	procGetOpenFileNameW = comdlg.NewProc("GetOpenFileNameW")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 )
 
 const (
@@ -49,6 +50,9 @@ const (
 	seeMaskNocloseprocess = 0x00000040
 	mbIconInformation     = 0x40
 	mbSystemModal         = 0x1000
+
+	smCxScreen = 0
+	smCyScreen = 1
 )
 
 // GetOpenFileNameW flags (commdlg.h).
@@ -144,6 +148,34 @@ func messageBox(title, text string) {
 	t, _ := windows.UTF16PtrFromString(title)
 	tt, _ := windows.UTF16PtrFromString(text)
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(tt)), uintptr(unsafe.Pointer(t)), mbIconInformation|mbSystemModal)
+}
+
+// systemMetrics reads a Windows GetSystemMetrics index (physical pixels).
+func systemMetrics(idx int) int {
+	r, _, _ := procGetSystemMetrics.Call(uintptr(idx))
+	return int(r)
+}
+
+// fitWindowToScreen sizes the window to fit the primary screen (converted to
+// Fyne logical units via the system scale) and centres it. Without this, a
+// window taller than the screen is centred off-screen and the top toolbar
+// disappears.
+func fitWindowToScreen(w fyne.Window, defW, defH float32) {
+	scale := fyne.CurrentApp().Driver().Device().SystemScaleForWindow(w)
+	if scale < 0.1 {
+		scale = 1
+	}
+	sw := float32(systemMetrics(smCxScreen)) / scale
+	sh := float32(systemMetrics(smCyScreen)) / scale
+	ww, wh := defW, defH
+	if sw > 100 && sw < ww {
+		ww = sw - 20
+	}
+	if sh > 100 && sh < wh {
+		wh = sh - 70 // leave room for the taskbar
+	}
+	w.Resize(fyne.NewSize(ww, wh))
+	w.CenterOnScreen()
 }
 
 // elevateApplyForms relaunches the app elevated (UAC) in -applyforms mode to
@@ -303,13 +335,13 @@ func main() {
 	if err != nil {
 		logFile("pdfium init failed: %v", err)
 		w.SetContent(startupError(err.Error()))
-		w.Resize(fyne.NewSize(1360, 820))
+		fitWindowToScreen(w, 1360, 820)
 		w.ShowAndRun()
 		return
 	}
 	ui := &appUI{win: w, svc: svc, sens: 1.0, selBlock: -1, zoom: 1.0}
 	w.SetContent(ui.buildUI())
-	w.Resize(fyne.NewSize(1360, 820))
+	fitWindowToScreen(w, 1360, 820)
 
 	if len(os.Args) > 1 && strings.HasSuffix(strings.ToLower(os.Args[1]), ".pdf") {
 		path := os.Args[1]
@@ -357,7 +389,7 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 	nextBtn := widget.NewButtonWithIcon("下一页", theme.NavigateNextIcon(), func() { a.gotoPage(a.curPage + 1) })
 	a.pageNav = widget.NewLabel("未加载 PDF")
 
-	top := container.NewHBox(
+	top := container.NewHScroll(container.NewHBox(
 		openBtn, reBtn,
 		widget.NewSeparator(),
 		widget.NewLabel("打印机:"), a.printerSel, refreshP,
@@ -366,7 +398,7 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 		widget.NewSeparator(),
 		zoom, a.zoomLabel,
 		container.NewHBox(prevBtn, a.pageNav, nextBtn),
-	)
+	))
 
 	a.pageImage = canvas.NewImageFromImage(nil)
 	a.pageImage.FillMode = canvas.ImageFillOriginal

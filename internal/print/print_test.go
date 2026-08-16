@@ -231,3 +231,27 @@ func TestPaperMatches(t *testing.T) {
 		t.Errorf("zero physical size must fail")
 	}
 }
+
+// TestFitToPrintable verifies content is scaled down (aspect kept) only when
+// it exceeds the printable area, never truncated.
+func TestFitToPrintable(t *testing.T) {
+	// fits -> unchanged
+	w, h := fitToPrintable(311, 193, 320, 240)
+	if w != 311 || h != 193 {
+		t.Errorf("fit(311x193 in 320x240) = %dx%d, want unchanged", w, h)
+	}
+	// width exceeds -> scaled down by width, aspect kept
+	w, h = fitToPrintable(311, 193, 240, 400)
+	if w != 240 || h != 149 { // 193 * 240/311 = 148.9 -> 149
+		t.Errorf("fit(311x193 in 240x400) = %dx%d, want 240x149", w, h)
+	}
+	// both fit after scaling
+	if w > 240 || h > 400 {
+		t.Errorf("scaled size must fit printable")
+	}
+	// zero printable -> unchanged (defensive)
+	w, h = fitToPrintable(311, 193, 0, 0)
+	if w != 311 || h != 193 {
+		t.Errorf("fit with zero printable must keep size")
+	}
+}
