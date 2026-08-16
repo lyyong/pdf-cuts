@@ -174,8 +174,19 @@ func fitWindowToScreen(w fyne.Window, defW, defH float32) {
 	if sh > 100 && sh < wh {
 		wh = sh - 70 // leave room for the taskbar
 	}
+	logFile("fitWindowToScreen: screen=%vx%v scale=%v window=%vx%v", sw, sh, scale, ww, wh)
 	w.Resize(fyne.NewSize(ww, wh))
 	w.CenterOnScreen()
+}
+
+// fitWindowLater runs fitWindowToScreen after the GLFW window is created:
+// SystemScaleForWindow dereferences the window's viewport, which is nil until
+// ShowAndRun starts, so calling it earlier blocks startup.
+func fitWindowLater(w fyne.Window, defW, defH float32) {
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		fyne.Do(func() { fitWindowToScreen(w, defW, defH) })
+	}()
 }
 
 // elevateApplyForms relaunches the app elevated (UAC) in -applyforms mode to
@@ -325,23 +336,27 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-applyforms" {
 		os.Exit(runApplyForms(os.Args[2:]))
 	}
+	logFile("main: start")
 	a := fyneapp.NewWithID("com.pdfcuts.app")
 	// Label printing is a light-theme workflow; forcing light avoids a dark
 	// (looking empty) window when Windows is in dark mode.
 	a.Settings().SetTheme(theme.LightTheme())
 	w := a.NewWindow("PDF 标签切分打印")
+	logFile("main: window created")
 
 	svc, err := pdfx.New()
 	if err != nil {
 		logFile("pdfium init failed: %v", err)
 		w.SetContent(startupError(err.Error()))
-		fitWindowToScreen(w, 1360, 820)
+		fitWindowLater(w, 1360, 820)
 		w.ShowAndRun()
 		return
 	}
+	logFile("main: pdfium ok")
 	ui := &appUI{win: w, svc: svc, sens: 1.0, selBlock: -1, zoom: 1.0}
 	w.SetContent(ui.buildUI())
-	fitWindowToScreen(w, 1360, 820)
+	fitWindowLater(w, 1360, 820)
+	logFile("main: ui ready, entering loop")
 
 	if len(os.Args) > 1 && strings.HasSuffix(strings.ToLower(os.Args[1]), ".pdf") {
 		path := os.Args[1]
@@ -352,6 +367,7 @@ func main() {
 	}
 
 	w.ShowAndRun()
+	logFile("main: loop exited")
 }
 
 func (a *appUI) buildUI() fyne.CanvasObject {
