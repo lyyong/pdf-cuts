@@ -86,7 +86,7 @@ GOSUMDB=off GOPROXY=https://mirrors.aliyun.com/goproxy,https://goproxy.cn,direct
 - **OS**: Windows 11, amd64 only. **Go**: 1.26.3 (module `pdfcuts`).
 - **Required toolchain**: MSYS2 mingw-w64 gcc at `C:\msys64\ucrt64\bin` (cgo for Fyne). No other external tools.
 - **Output**: single self-contained `pdfcuts.exe` (~67 MB — PDFium WASM embedded via `go:embed` + wazero). No runtime DLLs.
-- **Git**: remote `https://github.com/lyyong/pdf-cuts.git`, repo-local `http.proxy = http://127.0.0.1:10808` (required for GitHub access on this network). `main` tracks `origin/main`.
+- **Git**: remote is SSH (`git@github.com:lyyong/pdf-cuts.git`) routed through `ssh.github.com:443` via `~/.ssh/config` (GitHub HTTPS is intermittently blocked on this CN network; SSH 443 stays reachable). SSH key: `~/.ssh/id_ed25519` (add the .pub to the GitHub account). If HTTPS is up, plain `https://github.com/lyyong/pdf-cuts.git` also works (no proxy needed anymore — the old `http.proxy=127.0.0.1:10808` is defunct). `main` tracks `origin/main`.
 - **App log**: `%USERPROFILE%\.pdfcuts\app.log` (diagnose startup/print failures there).
 - No package manager beyond Go modules; no formatter/linter configured beyond `gofmt` (run `gofmt -w` after edits).
 
