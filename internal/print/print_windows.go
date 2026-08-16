@@ -232,6 +232,11 @@ type Job struct {
 	// current form is kept.
 	PaperWidthMM  float64
 	PaperHeightMM float64
+	// Binarize thresholds the image to pure black/white before sending it to
+	// the printer. Label printers are effectively 1-bit, and anti-aliased
+	// (grayscale) text edges from a 300 DPI render print blurry; thresholding
+	// keeps text and barcodes crisp.
+	Binarize bool
 	// Log receives per-job diagnostics (DPI, form the driver actually used...)
 	// so size-mismatch problems are diagnosable from the app log.
 	Log func(format string, args ...any)
@@ -612,7 +617,16 @@ func Print(job Job) error {
 	}
 
 	dstW, dstH := PixelSize(job.WidthMM, job.HeightMM, dpiX, dpiY)
-	bgra, imgW, imgH := toBGRA(job.Image)
+
+	// Centre the content inside the printable area when it is smaller than the
+	// paper (labels are normally centred on the label). Clamp to the top-left
+	// when the content fills or exceeds the printable area.
+	offX := centerOffset(dstW, printW)
+	offY := centerOffset(dstH, printH)
+	job.logf("print job: content %dx%dpx inside printable %dx%dpx -> offset %d,%d",
+		dstW, dstH, printW, printH, offX, offY)
+
+	bgra, imgW, imgH := toBGRA(job.Image, job.Binarize)
 
 	di := docInfo{
 		cbSize:  int32(unsafe.Sizeof(docInfo{})),
@@ -635,7 +649,7 @@ func Print(job Job) error {
 			procAbortDoc.Call(hdc)
 			return fmt.Errorf("StartPage: %w", e)
 		}
-		ok := dib(hdc, bgra, imgW, imgH, dstW, dstH)
+		ok := dib(hdc, bgra, imgW, imgH, offX, offY, dstW, dstH)
 		procEndPage.Call(hdc)
 		if !ok {
 			procAbortDoc.Call(hdc)
@@ -654,7 +668,7 @@ func getDeviceCaps(hdc uintptr, index int) uint32 {
 	return uint32(r)
 }
 
-func dib(hdc uintptr, pix []byte, srcW, srcH, dstW, dstH int) bool {
+func dib(hdc uintptr, pix []byte, srcW, srcH, dstX, dstY, dstW, dstH int) bool {
 	bi := bitmapInfo{bmiHeader: bitmapInfoHeader{
 		biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 		biWidth:       int32(srcW),
@@ -665,7 +679,7 @@ func dib(hdc uintptr, pix []byte, srcW, srcH, dstW, dstH int) bool {
 	}}
 	r, _, _ := procStretchDIBits.Call(
 		hdc,
-		0, 0, uintptr(dstW), uintptr(dstH),
+		uintptr(dstX), uintptr(dstY), uintptr(dstW), uintptr(dstH),
 		0, 0, uintptr(srcW), uintptr(srcH),
 		uintptr(unsafe.Pointer(&pix[0])),
 		uintptr(unsafe.Pointer(&bi)),
@@ -676,12 +690,28 @@ func dib(hdc uintptr, pix []byte, srcW, srcH, dstW, dstH int) bool {
 }
 
 // toBGRA composites img onto white and converts to 32bpp BGRA, top-down.
-func toBGRA(img image.Image) ([]byte, int, int) {
+// When binarize is true the composite is first thresholded to pure black and
+// white (see otsuThreshold) so text and barcode edges stay crisp on 1-bit
+// thermal label printers.
+func toBGRA(img image.Image, binarize bool) ([]byte, int, int) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(rgba, rgba.Bounds(), image.White, image.Point{}, draw.Src)
 	draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Over)
+
+	if binarize {
+		thr := otsuThreshold(rgba)
+		for i := 0; i < len(rgba.Pix); i += 4 {
+			g := lum(rgba.Pix[i], rgba.Pix[i+1], rgba.Pix[i+2])
+			if g <= thr {
+				rgba.Pix[i], rgba.Pix[i+1], rgba.Pix[i+2] = 0, 0, 0
+			} else {
+				rgba.Pix[i], rgba.Pix[i+1], rgba.Pix[i+2] = 255, 255, 255
+			}
+			rgba.Pix[i+3] = 255
+		}
+	}
 
 	pix := make([]byte, w*h*4)
 	for i := range w * h {
@@ -692,4 +722,60 @@ func toBGRA(img image.Image) ([]byte, int, int) {
 		pix[off+3] = rgba.Pix[off+3] // A
 	}
 	return pix, w, h
+}
+
+// centerOffset returns the top-left offset that centres a dst-sized item
+// inside an area-sized printable region, clamped to 0 when it does not fit.
+func centerOffset(dst, area int) int {
+	if dst < area {
+		return (area - dst) / 2
+	}
+	return 0
+}
+
+// lum returns the perceptual luminance of an RGB pixel (0..255).
+func lum(r, g, b byte) byte {
+	return byte((int(r)*299 + int(g)*587 + int(b)*114) / 1000)
+}
+
+// otsuThreshold computes a global black/white threshold using Otsu's method
+// over the grayscale histogram. For a uniform (all-white) image it returns
+// 128, which keeps an empty region white.
+func otsuThreshold(img *image.RGBA) uint8 {
+	var hist [256]int
+	for i := 0; i < len(img.Pix); i += 4 {
+		hist[lum(img.Pix[i], img.Pix[i+1], img.Pix[i+2])]++
+	}
+	total := 0
+	sum := 0
+	for g, n := range hist {
+		total += n
+		sum += g * n
+	}
+	if total == 0 {
+		return 128
+	}
+	sumB := 0
+	wB := 0
+	bestVar := 0.0
+	best := 128
+	for t := range 256 {
+		wB += hist[t]
+		if wB == 0 {
+			continue
+		}
+		wF := total - wB
+		if wF == 0 {
+			break
+		}
+		sumB += t * hist[t]
+		mB := float64(sumB) / float64(wB)
+		mF := float64(sum-sumB) / float64(wF)
+		between := float64(wB) * float64(wF) * (mB - mF) * (mB - mF)
+		if between > bestVar {
+			bestVar = between
+			best = t
+		}
+	}
+	return uint8(best)
 }

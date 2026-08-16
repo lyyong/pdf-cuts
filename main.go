@@ -21,7 +21,6 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
-	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -38,9 +37,11 @@ import (
 var (
 	shell32 = windows.NewLazySystemDLL("shell32.dll")
 	user32  = windows.NewLazySystemDLL("user32.dll")
+	comdlg  = windows.NewLazySystemDLL("comdlg32.dll")
 
-	procShellExecuteW = shell32.NewProc("ShellExecuteW")
-	procMessageBoxW   = user32.NewProc("MessageBoxW")
+	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
+	procMessageBoxW      = user32.NewProc("MessageBoxW")
+	procGetOpenFileNameW = comdlg.NewProc("GetOpenFileNameW")
 )
 
 const (
@@ -50,9 +51,74 @@ const (
 	mbSystemModal         = 0x1000
 )
 
+// GetOpenFileNameW flags (commdlg.h).
+const (
+	ofnHideReadOnly  = 0x00000004
+	ofnNoChangeDir   = 0x00000008
+	ofnPathMustExist = 0x00000800
+	ofnFileMustExist = 0x00001000
+	ofnLongNames     = 0x00200000
+	ofnExplorer      = 0x00080000
+)
+
+// openFileNameW mirrors the OPENFILENAMEW struct (field order is fixed by the
+// Windows header — do not reorder).
+type openFileNameW struct {
+	lStructSize       uint32
+	hwndOwner         uintptr
+	hInstance         uintptr
+	lpstrFilter       *uint16
+	lpstrCustomFilter *uint16
+	nMaxCustFilter    uint32
+	nFilterIndex      uint32
+	lpstrFile         *uint16
+	nMaxFile          uint32
+	lpstrFileTitle    *uint16
+	nMaxFileTitle     uint32
+	lpstrInitialDir   *uint16
+	lpstrTitle        *uint16
+	Flags             uint32
+	nFileOffset       uint16
+	nFileExtension    uint16
+	lpstrDefExt       *uint16
+	lCustData         uintptr
+	lpfnHook          uintptr
+	lpTemplateName    *uint16
+}
+
+// nativeOpenFileDialog shows the Windows system file-open dialog and returns
+// the selected path (empty string when cancelled).
+func nativeOpenFileDialog(title string) string {
+	filter, _ := windows.UTF16PtrFromString("PDF 文件 (*.pdf)\x00*.pdf\x00所有文件 (*.*)\x00*.*\x00\x00")
+	titlePtr, _ := windows.UTF16PtrFromString(title)
+
+	buf := make([]uint16, 4096)
+	ofn := openFileNameW{
+		lStructSize: uint32(unsafe.Sizeof(openFileNameW{})),
+		lpstrFilter: filter,
+		lpstrFile:   &buf[0],
+		nMaxFile:    uint32(len(buf)),
+		lpstrTitle:  titlePtr,
+		Flags: ofnExplorer | ofnLongNames | ofnHideReadOnly |
+			ofnPathMustExist | ofnFileMustExist | ofnNoChangeDir,
+	}
+	r, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf)
+}
+
 const (
 	displayDPI = 144.0
 	printDPI   = 300
+)
+
+// Paper-size presets shown in the left sidebar (mm).
+const (
+	preset40x30  = "40×30 mm"
+	preset100x80 = "100×80 mm"
+	presetCustom = "自定义"
 )
 
 // runApplyForms is the elevated helper: writes the printer's label size to
@@ -194,9 +260,9 @@ type appUI struct {
 	printing bool
 	zoom     float64
 
-	// cached high-DPI render for the current page+zoom
+	// cached high-DPI render for the current page+render DPI
 	zoomImg     image.Image
-	zoomImgZoom float64
+	zoomImgDPI  int
 	zoomImgPage int
 
 	pageImage  *canvas.Image
@@ -211,9 +277,14 @@ type appUI struct {
 	// app-level printer paper size (physical label size, mm; 0 = unset)
 	paperWmm    float64
 	paperHmm    float64
+	paperPreset *widget.Select
 	paperWEntry *widget.Entry
 	paperHEntry *widget.Entry
 	paperStatus *widget.Label
+
+	// guard against OnChanged loops when paper entries/preset are set
+	// programmatically
+	suppressPaperEvent bool
 }
 
 func main() {
@@ -223,18 +294,22 @@ func main() {
 		os.Exit(runApplyForms(os.Args[2:]))
 	}
 	a := fyneapp.NewWithID("com.pdfcuts.app")
+	// Label printing is a light-theme workflow; forcing light avoids a dark
+	// (looking empty) window when Windows is in dark mode.
+	a.Settings().SetTheme(theme.LightTheme())
 	w := a.NewWindow("PDF 标签切分打印")
-	w.Resize(fyne.NewSize(1360, 820))
 
 	svc, err := pdfx.New()
 	if err != nil {
 		logFile("pdfium init failed: %v", err)
 		w.SetContent(startupError(err.Error()))
+		w.Resize(fyne.NewSize(1360, 820))
 		w.ShowAndRun()
 		return
 	}
-	ui := &appUI{win: w, svc: svc, sens: 1.0, selBlock: -1, zoom: 1.5}
+	ui := &appUI{win: w, svc: svc, sens: 1.0, selBlock: -1, zoom: 1.0}
 	w.SetContent(ui.buildUI())
+	w.Resize(fyne.NewSize(1360, 820))
 
 	if len(os.Args) > 1 && strings.HasSuffix(strings.ToLower(os.Args[1]), ".pdf") {
 		path := os.Args[1]
@@ -243,6 +318,7 @@ func main() {
 			fyne.Do(func() { ui.loadFile(path) })
 		}()
 	}
+
 	w.ShowAndRun()
 }
 
@@ -292,83 +368,177 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 		container.NewHBox(prevBtn, a.pageNav, nextBtn),
 	)
 
-	// 打印机纸张尺寸设置（物理标签纸尺寸，和打印内容尺寸不同）
-	a.paperWEntry = widget.NewEntry()
-	a.paperWEntry.SetPlaceHolder("纸张宽 mm")
-	a.paperHEntry = widget.NewEntry()
-	a.paperHEntry.SetPlaceHolder("纸张高 mm")
-	pref := fyne.CurrentApp().Preferences()
-	if w := pref.Float("paperWmm"); w > 0 {
-		a.paperWmm = w
-		a.paperWEntry.SetText(fmt.Sprintf("%.1f", w))
-	}
-	if h := pref.Float("paperHmm"); h > 0 {
-		a.paperHmm = h
-		a.paperHEntry.SetText(fmt.Sprintf("%.1f", h))
-	}
-	a.paperStatus = widget.NewLabel("")
-	applyPaper := widget.NewButtonWithIcon("设置纸张大小", theme.ConfirmIcon(), a.applyPaperSize)
-	paperRow := container.NewHBox(
-		widget.NewLabel("打印机纸张:"), a.paperWEntry, widget.NewLabel("×"), a.paperHEntry,
-		applyPaper, a.paperStatus,
-	)
-	topBar := container.NewVBox(top, paperRow)
-
 	a.pageImage = canvas.NewImageFromImage(nil)
 	a.pageImage.FillMode = canvas.ImageFillOriginal
-	a.pageScroll = container.NewVScroll(a.pageImage)
+	// ScrollBoth so the full page can be panned at any zoom level.
+	a.pageScroll = container.NewScroll(a.pageImage)
 	a.pageScroll.SetMinSize(fyne.NewSize(680, 480))
 
 	a.blockPanel = container.NewVBox()
-	panelScroll := container.NewVScroll(a.blockPanel)
-	panelScroll.SetMinSize(fyne.NewSize(430, 480))
+	// Wrap the block list in a faster-scroll: wheel/trackpad deltas move it 1.2×.
+	blockScroll := newFasterScroll(a.blockPanel, 1.2)
 
 	a.status = widget.NewLabel("就绪")
 	bottom := container.NewBorder(nil, nil, nil, nil, a.status)
 
-	split := container.NewHSplit(a.pageScroll, panelScroll)
+	split := container.NewHSplit(a.pageScroll, a.buildRightPanel(blockScroll))
 	split.SetOffset(0.62)
-	return container.NewBorder(topBar, bottom, nil, nil, split)
+	a.refreshBlockPanel()
+	a.watchPreviewSize()
+	return container.NewBorder(top, bottom, nil, nil, split)
 }
 
-// applyPaperSize sets the printer's physical label size from the paper inputs
-// and applies it to the driver (elevating via UAC once when needed).
-func (a *appUI) applyPaperSize() {
-	if a.printer == "" {
-		dialog.ShowInformation("提示", "请先选择打印机", a.win)
+// watchPreviewSize re-fits the page preview when the window is resized or
+// maximized (Fyne has no window-resize callback, so we poll the scroll width).
+func (a *appUI) watchPreviewSize() {
+	go func() {
+		time.Sleep(time.Second) // let the window settle before watching
+		var last float32
+		for {
+			time.Sleep(400 * time.Millisecond)
+			fyne.Do(func() {
+				if len(a.pages) == 0 {
+					return
+				}
+				w := a.pageScroll.Size().Width
+				if last != 0 && math.Abs(float64(w-last)) > 10 {
+					// Fyne has no window-resize callback; a size change here means
+					// the split re-laid out, so re-fit the page to the new width.
+					a.refreshCanvas()
+				}
+				last = w
+			})
+		}
+	}()
+}
+
+// fasterScroll wraps a scroll container and multiplies wheel/trackpad deltas
+// so its content scrolls faster than the default 1:1 speed. The Scroll is
+// embedded by VALUE and ExtendBaseWidget is pointed at the wrapper so every
+// internal refresh (content position + scrollbar thumb) targets the renderer
+// that is actually painted — a pointer embed would refresh a dead renderer
+// and leave the scrollbar stuck.
+type fasterScroll struct {
+	container.Scroll
+	factor float32
+}
+
+func newFasterScroll(content fyne.CanvasObject, factor float32) *fasterScroll {
+	s := &fasterScroll{factor: factor}
+	s.Scroll.Direction = container.ScrollVerticalOnly
+	s.Scroll.Content = content
+	s.Scroll.SetMinSize(fyne.NewSize(430, 480))
+	s.Scroll.ExtendBaseWidget(s)
+	return s
+}
+
+func (s *fasterScroll) Scrolled(ev *fyne.ScrollEvent) {
+	ev.Scrolled = fyne.NewDelta(ev.Scrolled.DX*s.factor, ev.Scrolled.DY*s.factor)
+	s.Scroll.Scrolled(ev)
+}
+
+// buildRightPanel builds the right column: the paper-size controls (fixed at
+// the top) above the scrollable block list.
+func (a *appUI) buildRightPanel(blockScroll fyne.CanvasObject) fyne.CanvasObject {
+	return container.NewBorder(a.buildPaperBox(), nil, nil, nil, blockScroll)
+}
+
+// buildPaperBox builds the fixed paper-size controls (presets + custom input,
+// applied immediately). It stays pinned above the block list while the list
+// scrolls.
+func (a *appUI) buildPaperBox() fyne.CanvasObject {
+	paperTitle := widget.NewLabelWithStyle("打印纸张（标签尺寸）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	a.paperPreset = widget.NewSelect([]string{preset40x30, preset100x80, presetCustom}, a.paperPresetChanged)
+
+	a.paperWEntry = widget.NewEntry()
+	a.paperWEntry.SetPlaceHolder("宽 mm")
+	a.paperWEntry.OnChanged = func(string) { a.paperEntryChanged() }
+	a.paperHEntry = widget.NewEntry()
+	a.paperHEntry.SetPlaceHolder("高 mm")
+	a.paperHEntry.OnChanged = func(string) { a.paperEntryChanged() }
+
+	a.paperStatus = widget.NewLabel("")
+	a.paperStatus.Wrapping = fyne.TextWrapWord
+
+	// Restore the last-used size, defaulting to the 40×30 preset.
+	pref := fyne.CurrentApp().Preferences()
+	w := pref.Float("paperWmm")
+	h := pref.Float("paperHmm")
+	if w <= 0 || h <= 0 {
+		w, h = 40, 30
+	}
+	a.setPaperFields(w, h)
+
+	paperGrid := container.NewGridWithColumns(2,
+		widget.NewLabel("宽 (mm):"), a.paperWEntry,
+		widget.NewLabel("高 (mm):"), a.paperHEntry,
+	)
+	return container.NewVBox(paperTitle, a.paperPreset, paperGrid, a.paperStatus)
+}
+
+// setPaperFields updates the entries, preset selection and effective values
+// for the given paper size. Used by the preset dropdown and initial restore
+// (it rewrites both entry texts, so it must NOT run on every keystroke).
+func (a *appUI) setPaperFields(w, h float64) {
+	a.suppressPaperEvent = true
+	a.paperWEntry.SetText(fmt.Sprintf("%.1f", w))
+	a.paperHEntry.SetText(fmt.Sprintf("%.1f", h))
+	a.syncPreset(w, h)
+	a.suppressPaperEvent = false
+	a.applyPaperValues(w, h)
+}
+
+// syncPreset selects the matching preset (or 自定义) for a paper size.
+func (a *appUI) syncPreset(w, h float64) {
+	switch {
+	case w == 40 && h == 30:
+		a.paperPreset.SetSelected(preset40x30)
+	case w == 100 && h == 80:
+		a.paperPreset.SetSelected(preset100x80)
+	default:
+		a.paperPreset.SetSelected(presetCustom)
+	}
+}
+
+func (a *appUI) paperPresetChanged(s string) {
+	if a.suppressPaperEvent {
+		return
+	}
+	switch s {
+	case preset40x30:
+		a.setPaperFields(40, 30)
+	case preset100x80:
+		a.setPaperFields(100, 80)
+	}
+}
+
+func (a *appUI) paperEntryChanged() {
+	if a.suppressPaperEvent {
 		return
 	}
 	w, err1 := strconv.ParseFloat(strings.TrimSpace(a.paperWEntry.Text), 64)
 	h, err2 := strconv.ParseFloat(strings.TrimSpace(a.paperHEntry.Text), 64)
 	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
-		dialog.ShowInformation("提示", "请输入有效的纸张宽度和高度（mm）", a.win)
-		return
+		return // wait for a complete, valid pair
 	}
-	a.paperWmm, a.paperHmm = w, h
+	// Do not rewrite the entries here (the user may still be typing); only
+	// sync the dropdown and the effective print values.
+	a.suppressPaperEvent = true
+	a.syncPreset(w, h)
+	a.suppressPaperEvent = false
+	a.applyPaperValues(w, h)
+}
+
+// applyPaperValues stores the effective paper size (used by print jobs) and
+// persists it. The driver's private label-size table is written at print time
+// if needed (with UAC elevation), so no separate apply button is required.
+func (a *appUI) applyPaperValues(w, h float64) {
+	a.paperWmm = w
+	a.paperHmm = h
 	fyne.CurrentApp().Preferences().SetFloat("paperWmm", w)
 	fyne.CurrentApp().Preferences().SetFloat("paperHmm", h)
-	a.paperStatus.SetText("正在设置...")
-	err := print.ApplyXprinterForms(a.printer, w, h)
-	if err != nil && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		args := fmt.Sprintf("-applyforms %q %d %d", a.printer, int(math.Round(w)), int(math.Round(h)))
-		if e := elevateApplyForms(args); e != nil {
-			a.paperStatus.SetText("设置失败")
-			showError(a.win, "设置纸张尺寸失败", fmt.Sprintf("自动提权失败：%v\n原错误：%v", e, err))
-			return
-		}
-	} else if err != nil {
-		a.paperStatus.SetText("设置失败")
-		showError(a.win, "设置纸张尺寸失败", err.Error())
-		return
-	}
-	// verify the driver actually adopted the size
-	if pw, ph, verr := print.PhysicalPaper(a.printer); verr == nil && (pw != int(math.Round(w)) || ph != int(math.Round(h))) {
-		a.paperStatus.SetText(fmt.Sprintf("驱动仍为 %d×%dmm", pw, ph))
-		dialog.ShowInformation("注意", fmt.Sprintf("已写入驱动配置，但当前实际纸张仍为 %d×%dmm。\n请检查标签纸尺寸是否匹配、传感器/间隙设置是否正确。", pw, ph), a.win)
-		return
-	}
-	a.paperStatus.SetText(fmt.Sprintf("已设置 %.1f×%.1fmm", w, h))
-	dialog.ShowInformation("设置成功", fmt.Sprintf("打印机 %s 纸张尺寸已设置为 %.1f×%.1fmm", a.printer, w, h), a.win)
+	a.paperStatus.SetText(fmt.Sprintf("已生效 %.1f×%.1f mm", w, h))
 }
 
 func (a *appUI) refreshPrinters() {
@@ -389,15 +559,10 @@ func (a *appUI) refreshPrinters() {
 }
 
 func (a *appUI) openFile() {
-	d := dialog.NewFileOpen(func(rc fyne.URIReadCloser, err error) {
-		if err != nil || rc == nil {
-			return
-		}
-		defer rc.Close()
-		a.loadFile(rc.URI().Path())
-	}, a.win)
-	d.SetFilter(storage.NewExtensionFileFilter([]string{".pdf"}))
-	d.Show()
+	// Use the Windows system file dialog instead of Fyne's in-window one.
+	if path := nativeOpenFileDialog("选择 PDF 文件"); path != "" {
+		a.loadFile(path)
+	}
 }
 
 func (a *appUI) loadFile(path string) {
@@ -505,30 +670,37 @@ func (a *appUI) gotoPage(n int) {
 }
 
 // viewSource returns the best available rendered image and its px-per-pt scale
-// for the current page and zoom. A zoomed high-DPI render is produced lazily.
+// for the current page and zoom. If a higher-DPI render is needed it is
+// kicked off asynchronously and the base image is returned meanwhile.
 func (a *appUI) viewSource() (image.Image, float64, bool) {
 	pv := a.pages[a.curPage]
-	if a.zoom == 1 {
-		return pv.image, pv.scale, true
+	dpi := a.renderDPI()
+	if a.zoomImg != nil && a.zoomImgPage == a.curPage && a.zoomImgDPI == dpi {
+		return a.zoomImg, float64(dpi) / 72, true
 	}
-	if a.zoomImg != nil && a.zoomImgPage == a.curPage && a.zoomImgZoom == a.zoom {
-		return a.zoomImg, displayDPI * a.zoom / 72, true
+	if dpi <= int(displayDPI) {
+		return pv.image, pv.scale, true // base render is sharp enough
 	}
+	a.ensureZoomed()
 	return pv.image, pv.scale, false
 }
 
-// ensureZoomed kicks off an async high-DPI render for the current page+zoom.
+// ensureZoomed kicks off an async render at the DPI needed for the current
+// page and zoom (fit-based, so zoom==1 needs no extra render).
 func (a *appUI) ensureZoomed() {
-	if a.zoom == 1 || len(a.pages) == 0 {
+	if len(a.pages) == 0 {
 		return
 	}
-	if a.zoomImg != nil && a.zoomImgPage == a.curPage && a.zoomImgZoom == a.zoom {
+	dpi := a.renderDPI()
+	if dpi <= int(displayDPI) {
+		return // the base render is already sharp enough
+	}
+	if a.zoomImg != nil && a.zoomImgPage == a.curPage && a.zoomImgDPI == dpi {
 		return
 	}
-	page, zoom := a.curPage, a.zoom
+	page := a.curPage
 	a.status.SetText("正在高清渲染...")
 	go func() {
-		dpi := int(displayDPI * zoom)
 		img, err := a.doc.RenderPage(page, dpi)
 		fyne.Do(func() {
 			if err != nil {
@@ -537,7 +709,7 @@ func (a *appUI) ensureZoomed() {
 				return
 			}
 			a.zoomImg = img
-			a.zoomImgZoom = zoom
+			a.zoomImgDPI = dpi
 			a.zoomImgPage = page
 			a.refreshCanvas()
 		})
@@ -553,7 +725,7 @@ func (a *appUI) refreshCanvas() {
 		return
 	}
 	pv := a.pages[a.curPage]
-	src, scale, ready := a.viewSource()
+	src, srcScale, ready := a.viewSource()
 	if !ready {
 		a.ensureZoomed()
 	}
@@ -563,10 +735,10 @@ func (a *appUI) refreshCanvas() {
 
 	for i := range a.blocks {
 		blk := a.blocks[i]
-		px := int(blk.X * scale)
-		py := int((pv.page.H - blk.Y - blk.H) * scale)
-		pw := int(blk.W * scale)
-		ph := int(blk.H * scale)
+		px := int(blk.X * srcScale)
+		py := int((pv.page.H - blk.Y - blk.H) * srcScale)
+		pw := int(blk.W * srcScale)
+		ph := int(blk.H * srcScale)
 
 		col := color.RGBA{R: 0, G: 120, B: 255, A: 255}
 		if i == a.selBlock {
@@ -580,28 +752,86 @@ func (a *appUI) refreshCanvas() {
 		drawBadge(comp, px, py, i+1, col)
 	}
 
-	a.pageImage.Image = comp
-	a.pageImage.Resize(fyne.NewSize(float32(comp.Bounds().Dx()), float32(comp.Bounds().Dy())))
+	// Scale the composited page to the final display size: zoom==1 fits the
+	// page width to the preview viewport, higher zooms enlarge it.
+	targetScale := a.fitScale() * a.zoom
+	tw := int(math.Round(pv.page.W * targetScale))
+	th := int(math.Round(pv.page.H * targetScale))
+	if tw < 1 {
+		tw = 1
+	}
+	if th < 1 {
+		th = 1
+	}
+	var display image.Image = comp
+	if comp.Bounds().Dx() != tw || comp.Bounds().Dy() != th {
+		out := image.NewRGBA(image.Rect(0, 0, tw, th))
+		draw.CatmullRom.Scale(out, out.Bounds(), comp, comp.Bounds(), draw.Over, nil)
+		display = out
+	}
+	a.pageImage.Image = display
+	a.pageImage.Resize(fyne.NewSize(float32(tw), float32(th)))
 	a.pageImage.Refresh()
-	// auto-scroll so the selected block is visible
+	// auto-scroll so the selected block is visible (both axes, display coords)
 	if a.selBlock >= 0 && a.selBlock < len(a.blocks) {
 		blk := a.blocks[a.selBlock]
-		by := int((pv.page.H - blk.Y - blk.H) * scale)
-		off := float32(by) - 20
-		if off < 0 {
-			off = 0
+		bx := int(blk.X * targetScale)
+		by := int((pv.page.H - blk.Y - blk.H) * targetScale)
+		offX := float32(bx) - 20
+		offY := float32(by) - 20
+		if offX < 0 {
+			offX = 0
 		}
-		a.pageScroll.Offset = fyne.NewPos(0, off)
+		if offY < 0 {
+			offY = 0
+		}
+		a.pageScroll.Offset = fyne.NewPos(offX, offY)
 	}
 	a.pageScroll.Refresh()
 }
 
-func fillRect(img *image.RGBA, x, y, w, h int, c color.Color) {
+// fitScale returns the px-per-pt scale that fits the current page width to
+// the preview viewport; this is the zoom==1 base.
+func (a *appUI) fitScale() float64 {
+	pv := a.pages[a.curPage]
+	vw := float64(a.pageScroll.Size().Width)
+	if vw < 50 {
+		vw = 680 // viewport not laid out yet
+	}
+	return vw / pv.page.W
+}
+
+// renderDPI returns the DPI at which the current page must be rendered so the
+// displayed image matches fitScale × zoom (minimum 60 DPI for legible text).
+func (a *appUI) renderDPI() int {
+	dpi := int(math.Round(a.fitScale() * 72 * a.zoom))
+	if dpi < 60 {
+		dpi = 60
+	}
+	return dpi
+}
+
+// fillRect paints a rectangle over the existing pixels using alpha blending,
+// so the page content (text/barcode) stays visible beneath the tint. A fully
+// opaque color (A == 255) simply replaces the pixels (used by drawBadge).
+func fillRect(img *image.RGBA, x, y, w, h int, c color.RGBA) {
+	a := int(c.A)
+	if a == 0 {
+		return
+	}
 	for yy := y; yy < y+h && yy < img.Bounds().Dy(); yy++ {
 		for xx := x; xx < x+w && xx < img.Bounds().Dx(); xx++ {
-			if yy >= 0 && xx >= 0 {
-				img.Set(xx, yy, c)
+			if yy < 0 || xx < 0 {
+				continue
 			}
+			o := img.PixOffset(xx, yy)
+			r := int(img.Pix[o])
+			g := int(img.Pix[o+1])
+			b := int(img.Pix[o+2])
+			img.Pix[o] = uint8((int(c.R)*a + r*(255-a)) / 255)
+			img.Pix[o+1] = uint8((int(c.G)*a + g*(255-a)) / 255)
+			img.Pix[o+2] = uint8((int(c.B)*a + b*(255-a)) / 255)
+			img.Pix[o+3] = 255
 		}
 	}
 }
@@ -654,7 +884,7 @@ func drawBadge(img *image.RGBA, x, y, num int, col color.RGBA) {
 func (a *appUI) refreshBlockPanel() {
 	a.blockPanel.Objects = nil
 	if len(a.pages) == 0 || len(a.blocks) == 0 {
-		a.blockPanel.Add(widget.NewLabel("打开 PDF 后自动识别小块\n在左侧页面中查看切分结果"))
+		a.blockPanel.Add(widget.NewLabel("打开 PDF 后自动识别小块\n在中间页面预览中查看切分结果"))
 		a.win.Canvas().Refresh(a.blockPanel)
 		return
 	}
@@ -774,6 +1004,7 @@ func (a *appUI) printBlocks(idxs []int) {
 				Copies:   b.Copies,
 				Image:    crop,
 				Log:      logFile,
+				Binarize: true,
 			}
 			if a.paperWmm > 0 && a.paperHmm > 0 {
 				job.PaperWidthMM = a.paperWmm

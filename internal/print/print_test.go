@@ -2,6 +2,8 @@ package print
 
 import (
 	"encoding/binary"
+	"image"
+	"image/color"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -137,6 +139,80 @@ func TestPatchFormsBlobPreset(t *testing.T) {
 	// out of range entry rejected
 	if _, err := patchFormsBlob(blob, 40, 30, 99); err == nil {
 		t.Errorf("out-of-range entry must fail")
+	}
+}
+
+// TestCenterOffset checks that content smaller than the printable area is
+// centred (integer division) and that oversized content is clamped to 0.
+func TestCenterOffset(t *testing.T) {
+	if off := centerOffset(100, 300); off != 100 {
+		t.Errorf("centerOffset(100, 300) = %d, want 100", off)
+	}
+	if off := centerOffset(101, 300); off != 99 {
+		t.Errorf("centerOffset(101, 300) = %d, want 99", off)
+	}
+	if off := centerOffset(300, 300); off != 0 {
+		t.Errorf("centerOffset(300, 300) = %d, want 0", off)
+	}
+	if off := centerOffset(400, 300); off != 0 {
+		t.Errorf("centerOffset(400, 300) = %d, want 0", off)
+	}
+}
+
+// TestToBGRABinarize checks that a thresholded image contains only pure
+// black and pure white pixels, and that a black glyph on white survives.
+func TestToBGRABinarize(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	// mostly white with a black diagonal and two anti-aliased gray pixels.
+	for y := range 4 {
+		for x := range 4 {
+			src.Set(x, y, color.White)
+		}
+	}
+	src.Set(0, 0, color.Black)
+	src.Set(1, 1, color.Gray{Y: 40})  // should become black
+	src.Set(2, 2, color.Gray{Y: 220}) // should become white
+
+	pix, w, h := toBGRA(src, true)
+	if w != 4 || h != 4 {
+		t.Fatalf("size = %dx%d, want 4x4", w, h)
+	}
+	for i := 0; i < len(pix); i += 4 {
+		b, g, r := pix[i], pix[i+1], pix[i+2]
+		if !(r == 0 && g == 0 && b == 0) && !(r == 255 && g == 255 && b == 255) {
+			t.Fatalf("pixel %d = (%d,%d,%d), want pure black or white", i/4, r, g, b)
+		}
+	}
+	// pixel (1,1) gray 40 -> black
+	if pix[(1*4+1)*4] != 0 || pix[(1*4+1)*4+1] != 0 || pix[(1*4+1)*4+2] != 0 {
+		t.Errorf("gray 40 must be binarized to black")
+	}
+	// pixel (2,2) gray 220 -> white
+	if pix[(2*4+2)*4] != 255 || pix[(2*4+2)*4+1] != 255 || pix[(2*4+2)*4+2] != 255 {
+		t.Errorf("gray 220 must be binarized to white")
+	}
+}
+
+// TestToBGRABinarizeOff keeps grayscale values when binarization is off.
+func TestToBGRABinarizeOff(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	src.Set(0, 0, color.Gray{Y: 128})
+	pix, _, _ := toBGRA(src, false)
+	if pix[0] != 128 || pix[1] != 128 || pix[2] != 128 {
+		t.Errorf("binarize=false must keep gray 128, got (%d,%d,%d)", pix[0], pix[1], pix[2])
+	}
+}
+
+// TestOtsuThresholdUniform falls back to 128 on a uniform image.
+func TestOtsuThresholdUniform(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := range 8 {
+		for x := range 8 {
+			img.Set(x, y, color.White)
+		}
+	}
+	if thr := otsuThreshold(img); thr != 128 {
+		t.Errorf("otsuThreshold(all white) = %d, want 128", thr)
 	}
 }
 
