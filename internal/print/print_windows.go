@@ -584,6 +584,12 @@ func Print(job Job) error {
 			if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 				return fmt.Errorf("%w: %v", ErrNeedAdminLabelSize, err)
 			}
+			// No FORMS table → not an Xprinter-style label driver (e.g.
+			// Microsoft Print to PDF). Best effort: keep the driver's current
+			// form and draw the content at its exact size centred on it.
+			job.logf("print job: WARNING %q has no FORMS label-size table — paper stays "+
+				"%dx%dmm; content is drawn at exact size centred. Set the paper in the "+
+				"printer preferences if %dx%dmm is required.", job.Printer, physW, physH, pw, ph)
 		} else {
 			applied = true
 			job.logf("print job: label size set via FORMS registry to %dx%dmm", pw, ph)
@@ -605,18 +611,10 @@ func Print(job Job) error {
 			printWmm = float64(printW) / float64(dpiX) * 25.4
 			printHmm = float64(printH) / float64(dpiY) * 25.4
 		}
-		if !paperMatches(physW, physH, paperW, paperH) {
-			if applied {
-				return fmt.Errorf("已自动写入打印机标签尺寸 %d×%dmm，但驱动仍使用 %d×%dmm。\n\n"+
-					"请在 Windows 打印机首选项中手动将标签尺寸设为 %d×%dmm（和实际标签一致），\n"+
-					"然后在程序里把\"纸张宽度/高度\"留空重新打印。",
-					pw, ph, physW, physH, pw, ph)
-			}
-			return fmt.Errorf("无法设置打印机纸张尺寸：请求 %d×%dmm，驱动实际为 %d×%dmm。\n\n"+
-				"已尝试自动写入驱动标签尺寸表但未成功（需管理员权限）。请：\n"+
-				"1. 右键 pdfcuts.exe → 以管理员身份运行，然后重新打印；或\n"+
-				"2. 在 Windows 打印机首选项中将标签尺寸手动设为 %d×%dmm，\n"+
-				"   然后在程序里把\"纸张宽度/高度\"留空。",
+		if applied && !paperMatches(physW, physH, paperW, paperH) {
+			return fmt.Errorf("已自动写入打印机标签尺寸 %d×%dmm，但驱动仍使用 %d×%dmm。\n\n"+
+				"请在 Windows 打印机首选项中手动将标签尺寸设为 %d×%dmm（和实际标签一致），\n"+
+				"然后在程序里把\"纸张宽度/高度\"留空重新打印。",
 				pw, ph, physW, physH, pw, ph)
 		}
 	}
