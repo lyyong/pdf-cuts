@@ -65,6 +65,11 @@ const (
 	horzRes  = 8  // GetDeviceCaps: printable width in px
 	vertRes  = 10 // GetDeviceCaps: printable height in px
 
+	physicalWidth  = 110 // GetDeviceCaps: physical page width in px
+	physicalHeight = 111 // GetDeviceCaps: physical page height in px
+	physicalOffX   = 112 // GetDeviceCaps: printable origin offset from page left
+	physicalOffY   = 113 // GetDeviceCaps: printable origin offset from page top
+
 	dibRGBColors = 0
 	srcCopy      = 0x00CC0020
 )
@@ -619,13 +624,39 @@ func Print(job Job) error {
 	dstW, dstH := PixelSize(job.WidthMM, job.HeightMM, dpiX, dpiY)
 
 	// Scale the content down (keep aspect ratio) when it exceeds the printable
-	// area so it is never truncated, then centre it inside the printable area
-	// (labels are normally centred on the label).
+	// area so it is never truncated, then centre it on the PHYSICAL page: the
+	// DC origin sits at the printable-area corner, which is PHYSICALOFFSETX/Y
+	// from the physical page corner, so device coords of the physical centre
+	// are (phys/2 - offset).
 	dstW, dstH = fitToPrintable(dstW, dstH, printW, printH)
-	offX := centerOffset(dstW, printW)
-	offY := centerOffset(dstH, printH)
-	job.logf("print job: content %dx%dpx inside printable %dx%dpx -> offset %d,%d",
-		dstW, dstH, printW, printH, offX, offY)
+	// Physical-page geometry in device px. Offsets can be negative, and
+	// GetDeviceCaps returns them as DWORD — sign-extend via int32.
+	pgW := int(int32(getDeviceCaps(hdc, physicalWidth)))
+	pgH := int(int32(getDeviceCaps(hdc, physicalHeight)))
+	offX := int(int32(getDeviceCaps(hdc, physicalOffX)))
+	offY := int(int32(getDeviceCaps(hdc, physicalOffY)))
+	dstX := (pgW-dstW)/2 - offX
+	dstY := (pgH-dstH)/2 - offY
+	if dstX < 0 {
+		dstX = 0
+	}
+	if dstY < 0 {
+		dstY = 0
+	}
+	if dstX+dstW > printW {
+		dstX = printW - dstW
+	}
+	if dstY+dstH > printH {
+		dstY = printH - dstH
+	}
+	if dstX < 0 {
+		dstX = 0
+	}
+	if dstY < 0 {
+		dstY = 0
+	}
+	job.logf("print job: content %dx%dpx centred on %dx%dmm label at %d,%d (printable %dx%d offset %d,%d)",
+		dstW, dstH, physW, physH, dstX, dstY, printW, printH, offX, offY)
 
 	bgra, imgW, imgH := toBGRA(job.Image, job.Binarize)
 
@@ -650,7 +681,7 @@ func Print(job Job) error {
 			procAbortDoc.Call(hdc)
 			return fmt.Errorf("StartPage: %w", e)
 		}
-		ok := dib(hdc, bgra, imgW, imgH, offX, offY, dstW, dstH)
+		ok := dib(hdc, bgra, imgW, imgH, dstX, dstY, dstW, dstH)
 		procEndPage.Call(hdc)
 		if !ok {
 			procAbortDoc.Call(hdc)

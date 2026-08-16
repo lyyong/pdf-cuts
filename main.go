@@ -174,7 +174,8 @@ func fitWindowToScreen(w fyne.Window, defW, defH float32) {
 	if sh > 100 && sh < wh {
 		wh = sh - 70 // leave room for the taskbar
 	}
-	logFile("fitWindowToScreen: screen=%vx%v scale=%v window=%vx%v", sw, sh, scale, ww, wh)
+	logFile("fitWindowToScreen: screen=%vx%v scale=%v canvasScale=%v window=%vx%v", sw, sh, scale,
+		w.Canvas().Scale(), ww, wh)
 	w.Resize(fyne.NewSize(ww, wh))
 	w.CenterOnScreen()
 }
@@ -356,6 +357,12 @@ func main() {
 	ui := &appUI{win: w, svc: svc, sens: 1.0, selBlock: -1, zoom: 1.0}
 	w.SetContent(ui.buildUI())
 	fitWindowLater(w, 1360, 820)
+	go func() { // diagnose actual canvas size after the fit settles
+		time.Sleep(2 * time.Second)
+		fyne.Do(func() {
+			logFile("canvas size after fit: %v scale=%v", w.Canvas().Size(), w.Canvas().Scale())
+		})
+	}()
 	logFile("main: ui ready, entering loop")
 
 	if len(os.Args) > 1 && strings.HasSuffix(strings.ToLower(os.Args[1]), ".pdf") {
@@ -420,7 +427,7 @@ func (a *appUI) buildUI() fyne.CanvasObject {
 	a.pageImage.FillMode = canvas.ImageFillOriginal
 	// ScrollBoth so the full page can be panned at any zoom level.
 	a.pageScroll = container.NewScroll(a.pageImage)
-	a.pageScroll.SetMinSize(fyne.NewSize(680, 480))
+	a.pageScroll.SetMinSize(fyne.NewSize(560, 300))
 
 	a.blockPanel = container.NewVBox()
 	// Wrap the block list in a faster-scroll: wheel/trackpad deltas move it 1.2×.
@@ -475,7 +482,7 @@ func newFasterScroll(content fyne.CanvasObject, factor float32) *fasterScroll {
 	s := &fasterScroll{factor: factor}
 	s.Scroll.Direction = container.ScrollVerticalOnly
 	s.Scroll.Content = content
-	s.Scroll.SetMinSize(fyne.NewSize(430, 480))
+	s.Scroll.SetMinSize(fyne.NewSize(400, 300))
 	s.Scroll.ExtendBaseWidget(s)
 	return s
 }
